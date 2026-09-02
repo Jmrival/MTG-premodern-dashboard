@@ -20,6 +20,7 @@ Options:
 """
 
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -81,6 +82,7 @@ RULES: list[tuple[str, list[str], dict[str, str]]] = [
         "bazaar of baghdad", "confluencia", "citadel", "mtg pirulo",
         "rosario", "córdoba", "cordoba", "mendoza", "tucumán", "tucuman",
         "santa fe", "mar del plata", "old skull lp", "old skull la plata",
+        "comodoro", "premoderncordoba",
     ], {
         "buenos aires": "Buenos Aires",
         "neuqu": "Neuquén",
@@ -95,12 +97,20 @@ RULES: list[tuple[str, list[str], dict[str, str]]] = [
         "tucuman": "Tucumán",
         "santa fe": "Santa Fe",
         "mar del plata": "Mar del Plata",
+        "comodoro": "Comodoro Rivadavia",
+    }),
+    ("Chile", [
+        "chile", "calama", "concepci",
+    ], {
+        "calama": "Calama",
+        "concepci": "Concepción",
     }),
     ("Spain", [
         "spain", "spanish", "españa", "espana", "tecnoliga", "liga madrileña", "liga madrilena",
-        "liga premodern", "alicante", "valencia", "madrid", "bilbao", "mallorca",
+        "alicante", "valencia", "madrid", "bilbao", "mallorca",
         "granada", "sevilla", "barcelona", "zaragoza", "murcia", "extremadura",
-        "galicia", "asturias", "cantabria", "navarra",
+        "galicia", "asturias", "cantabria", "navarra", "burgos", "almer",
+        "gasteiz", "albacete", "magicmallorca",
     ], {
         "alicante": "Alicante",
         "valencia": "Valencia",
@@ -116,6 +126,10 @@ RULES: list[tuple[str, list[str], dict[str, str]]] = [
         "murcia": "Murcia",
         "extremadura": "Extremadura",
         "galicia": "Galicia",
+        "burgos": "Burgos",
+        "almer": "Almería",
+        "gasteiz": "Vitoria-Gasteiz",
+        "albacete": "Albacete",
     }),
     ("Italy", [
         "italy", "italian", "italia", "lega", "milano", "roma", "bologna",
@@ -167,7 +181,7 @@ RULES: list[tuple[str, list[str], dict[str, str]]] = [
     ("Brazil", [
         "brazil", "brasil", "são paulo", "sao paulo", "fortaleza", "paulista",
         "rio de janeiro", "belo horizonte", "curitiba", "recife", "porto alegre",
-        "polar jogos", "liga paulista",
+        "polar jogos", "liga paulista", "ludenz",
     ], {
         "são paulo": "São Paulo",
         "sao paulo": "São Paulo",
@@ -223,20 +237,22 @@ RULES: list[tuple[str, list[str], dict[str, str]]] = [
     }),
     ("Sweden", [
         "sweden", "swedish", "stockholm", "göteborg", "goteborg", "malmö", "malmo",
-        "norrlands",
+        "norrlands", "linköping", "linkoping",
     ], {
         "stockholm": "Stockholm",
         "göteborg": "Göteborg",
         "goteborg": "Göteborg",
         "malmö": "Malmö",
         "malmo": "Malmö",
+        "linköping": "Linköping",
+        "linkoping": "Linköping",
     }),
     ("USA", [
         "portland", "philadelphia", "bellingham", "minneapolis", "chicago",
         "new york", "los angeles", "seattle", "boston", "detroit",
         ", nh)", ", ma)", ", md)", ", mn)", ", ca)", ", mi)", ", wa)",
         ", ny)", ", tx)", ", fl)", ", oh)", ", il)", ", pa)",
-        "newington", "worcester",
+        "newington", "worcester", "southern california",
     ], {
         "portland": "Portland, OR",
         "philadelphia": "Philadelphia, PA",
@@ -249,6 +265,7 @@ RULES: list[tuple[str, list[str], dict[str, str]]] = [
         "boston": "Boston, MA",
         "detroit": "Detroit, MI",
         "newington": "Newington, NH",
+        "southern california": "Southern California",
     }),
     ("Singapore", [
         "singapore",
@@ -259,6 +276,47 @@ RULES: list[tuple[str, list[str], dict[str, str]]] = [
         "philippines", "manila", "filipino",
     ], {
         "manila": "Manila",
+    }),
+    ("China", [
+        "china", "beijing",
+    ], {
+        "beijing": "Beijing",
+    }),
+    ("Czech Republic", [
+        "czech", "brno",
+    ], {
+        "brno": "Brno",
+    }),
+    ("Russia", [
+        "russia", "russian", "uralskiye",
+    ], {}),
+    ("Denmark", [
+        "denmark", "danish", "copenhagen", "københavn", "kobenhavn", "kappa bar",
+    ], {
+        "copenhagen": "Copenhagen",
+        "københavn": "Copenhagen",
+        "kobenhavn": "Copenhagen",
+        "kappa bar": "Copenhagen",
+    }),
+    ("Poland", [
+        "poland", "polish", "krakow", "kraków", "warsaw",
+    ], {
+        "krakow": "Kraków",
+        "kraków": "Kraków",
+        "warsaw": "Warsaw",
+    }),
+    ("Canada", [
+        "canada", "canadian", "quebec", "boutique mythique", "toronto", "montreal",
+        "montréal", "vancouver", "ottawa", "aylmer",
+    ], {
+        "quebec": "Quebec City",
+        "boutique mythique": "Quebec City",
+        "aylmer": "Aylmer, Quebec",
+        "toronto": "Toronto",
+        "montreal": "Montreal",
+        "montréal": "Montreal",
+        "vancouver": "Vancouver",
+        "ottawa": "Ottawa",
     }),
     ("Australia", [
         "australia", "sydney", "melbourne", "brisbane", "perth", "adelaide",
@@ -283,17 +341,36 @@ RULES: list[tuple[str, list[str], dict[str, str]]] = [
 ]
 
 
+_SINGLE_WORD_RE = re.compile(r"^[a-zA-Zà-ÿÀ-Ÿ]+$")
+
+
+def _keyword_matches(kw: str, name_lower: str) -> bool:
+    """True if kw matches name_lower. Single-word keywords (letters only, e.g.
+    "roma", "essen", "napoli") require a LEFT word boundary, to avoid false
+    positives from substrings inside unrelated words (e.g. "roma" matching
+    inside "Retromancers" or "Poromagia" — in every such case the keyword
+    starts mid-word, with no boundary before it). No RIGHT boundary is
+    required, since these keywords are often the root of an inflected local
+    form (e.g. "valencia" -> "valenciana", "norrlands" -> the Swedish
+    compound "norrlandsmästerskapen") that would otherwise be missed.
+    Multi-word/punctuated keywords (e.g. "buenos aires", "(germany", ", ma)")
+    are already specific enough and keep plain substring matching."""
+    if _SINGLE_WORD_RE.match(kw):
+        return re.search(r"\b" + re.escape(kw), name_lower) is not None
+    return kw in name_lower
+
+
 def detect_location(name: str) -> tuple[str, str | None]:
     """Return (country, city) for a tournament name. Falls back to ('Unknown', None)."""
     name_lower = name.lower()
     for country, keywords, city_map in RULES:
         for kw in keywords:
-            if kw in name_lower:
+            if _keyword_matches(kw, name_lower):
                 city = None
                 # Try all city keywords, pick most specific (longest match)
                 best = ""
                 for ck, cv in city_map.items():
-                    if ck in name_lower and len(ck) > len(best):
+                    if _keyword_matches(ck, name_lower) and len(ck) > len(best):
                         best = ck
                         city = cv
                 return country, city
